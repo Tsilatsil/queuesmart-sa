@@ -72,28 +72,66 @@ fun upcomingWeekdays(count: Int = 14): List<LocalDate> {
         .toList()
 }
 
-// Decides which screen to show, based on what the person has chosen so far
+// Decides which screen to show, based on what the person has chosen so far:
+// province -> city -> (office, if the city has more than one) -> service -> booking
 @Composable
 fun App(modifier: Modifier = Modifier) {
     var session by remember { mutableStateOf<AuthResponse?>(null) }
+
+    // All offices, loaded once after login
+    var allBranches by remember { mutableStateOf<List<Branch>>(emptyList()) }
+    var branchesError by remember { mutableStateOf<String?>(null) }
+    var branchesReload by remember { mutableIntStateOf(0) }
+
+    var selectedProvince by remember { mutableStateOf<String?>(null) }
+    var selectedCity by remember { mutableStateOf<String?>(null) }
     var selectedBranch by remember { mutableStateOf<Branch?>(null) }
     var selectedService by remember { mutableStateOf<ServiceType?>(null) }
     var booking by remember { mutableStateOf(false) }
     var showMyBookings by remember { mutableStateOf(false) }
 
     val current = session
-    val branch = selectedBranch
-    val service = selectedService
 
-    // Makes the phone's own Back button step back one screen
-    BackHandler(enabled = showMyBookings || branch != null) {
+    // Load the offices when someone logs in (and again if "Try again" is tapped)
+    LaunchedEffect(current?.token, branchesReload) {
+        if (current != null) {
+            branchesError = null
+            try {
+                allBranches = ApiClient.api.getBranches()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                branchesError = errorMessage(e)
+            }
+        }
+    }
+
+    // Steps back exactly one screen. Used by the phone's Back button
+    // and by the on-screen "Back" buttons.
+    fun goBack() {
+        val province = selectedProvince
+        val city = selectedCity
         when {
             showMyBookings -> showMyBookings = false
             booking -> booking = false
-            service != null -> selectedService = null
-            else -> selectedBranch = null
+            selectedService != null -> selectedService = null
+            selectedBranch != null -> {
+                selectedBranch = null
+                // A city with one office skipped the office screen, so go back past it too
+                val offices = allBranches.count { it.province == province && it.city == city }
+                if (offices <= 1) selectedCity = null
+            }
+            city != null -> selectedCity = null
+            else -> selectedProvince = null
         }
     }
+
+    BackHandler(enabled = showMyBookings || selectedProvince != null) { goBack() }
+
+    val province = selectedProvince
+    val city = selectedCity
+    val branch = selectedBranch
+    val service = selectedService
 
     when {
         current == null -> AuthScreen(
@@ -104,16 +142,25 @@ fun App(modifier: Modifier = Modifier) {
         showMyBookings -> MyBookingsScreen(
             modifier,
             token = current.token,
-            onBack = { showMyBookings = false }
+            onBack = { goBack() }
         )
 
-        branch == null -> BranchesScreen(
+        allBranches.isEmpty() -> LoadingScreen(
+            modifier,
+            error = branchesError,
+            onRetry = { branchesReload++ }
+        )
+
+        province == null -> ProvincesScreen(
             modifier,
             userName = current.user.name,
-            onBranchClick = { selectedBranch = it },
+            branches = allBranches,
+            onProvinceClick = { selectedProvince = it },
             onMyBookings = { showMyBookings = true },
             onLogout = {
                 session = null
+                selectedProvince = null
+                selectedCity = null
                 selectedBranch = null
                 selectedService = null
                 booking = false
@@ -121,10 +168,31 @@ fun App(modifier: Modifier = Modifier) {
             }
         )
 
+        city == null -> CitiesScreen(
+            modifier,
+            province = province,
+            branches = allBranches.filter { it.province == province },
+            onBack = { goBack() },
+            onCityChosen = { chosenCity, offices ->
+                selectedCity = chosenCity
+                // Only one office in this city? Skip the "choose an office" step
+                if (offices.size == 1) selectedBranch = offices.first()
+            }
+        )
+
+        branch == null -> OfficesScreen(
+            modifier,
+            province = province,
+            city = city,
+            offices = allBranches.filter { it.province == province && it.city == city },
+            onBack = { goBack() },
+            onOfficeClick = { selectedBranch = it }
+        )
+
         service == null -> ServicesScreen(
             modifier,
             branch = branch,
-            onBack = { selectedBranch = null },
+            onBack = { goBack() },
             onServiceClick = { selectedService = it }
         )
 
@@ -132,7 +200,7 @@ fun App(modifier: Modifier = Modifier) {
             modifier,
             branch = branch,
             service = service,
-            onBack = { selectedService = null },
+            onBack = { goBack() },
             onBook = { booking = true }
         )
 
@@ -141,11 +209,13 @@ fun App(modifier: Modifier = Modifier) {
             token = current.token,
             branch = branch,
             service = service,
-            onBack = { booking = false },
+            onBack = { goBack() },
             onDone = {
                 booking = false
                 selectedService = null
                 selectedBranch = null
+                selectedCity = null
+                selectedProvince = null
             }
         )
     }
@@ -245,26 +315,45 @@ fun AuthScreen(
     }
 }
 
+// Shown while the offices load after login, or if loading failed
 @Composable
-fun BranchesScreen(
+fun LoadingScreen(
+    modifier: Modifier = Modifier,
+    error: String?,
+    onRetry: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (error != null) {
+            Text("Could not load the offices", style = MaterialTheme.typography.titleMedium)
+            Text(error, color = MaterialTheme.colorScheme.error)
+            Button(onClick = onRetry) { Text("Try again") }
+        } else {
+            Text("Loading offices...", style = MaterialTheme.typography.titleMedium)
+            CircularProgressIndicator()
+        }
+    }
+}
+
+@Composable
+fun ProvincesScreen(
     modifier: Modifier = Modifier,
     userName: String,
-    onBranchClick: (Branch) -> Unit,
+    branches: List<Branch>,
+    onProvinceClick: (String) -> Unit,
     onMyBookings: () -> Unit,
     onLogout: () -> Unit
 ) {
-    var branches by remember { mutableStateOf<List<Branch>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(Unit) {
-        try {
-            branches = ApiClient.api.getBranches()
-        } catch (e: Exception) {
-            error = errorMessage(e)
-        } finally {
-            loading = false
-        }
+    // (province name, number of cities), sorted A to Z
+    val provinces = remember(branches) {
+        branches
+            .groupBy { it.province }
+            .map { (name, list) -> name to list.map { it.city }.distinct().size }
+            .sortedBy { it.first.lowercase() }
     }
 
     Column(modifier = modifier.padding(16.dp)) {
@@ -275,30 +364,139 @@ fun BranchesScreen(
             TextButton(onClick = onLogout) { Text("Log out") }
         }
 
-        Text("Choose a branch", style = MaterialTheme.typography.headlineSmall)
+        Text("Choose your province", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            "Demo project: all offices and addresses are fictional.",
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(top = 4.dp)
+        )
 
-        when {
-            loading -> CircularProgressIndicator(Modifier.padding(top = 16.dp))
-            error != null -> Text("Error: $error", Modifier.padding(top = 16.dp))
-            else -> LazyColumn(
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(top = 16.dp)
+        ) {
+            items(provinces) { (provinceName, cityCount) ->
+                Card(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { onProvinceClick(provinceName) }
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(provinceName, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (cityCount == 1) "1 city" else "$cityCount cities",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CitiesScreen(
+    modifier: Modifier = Modifier,
+    province: String,
+    branches: List<Branch>,
+    onBack: () -> Unit,
+    onCityChosen: (String, List<Branch>) -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+
+    // (city name, its offices), sorted A to Z ignoring capital letters
+    val cities = remember(branches) {
+        branches
+            .groupBy { it.city }
+            .entries
+            .sortedBy { it.key.lowercase() }
+            .map { it.key to it.value }
+    }
+    val shown = cities.filter { it.first.contains(query.trim(), ignoreCase = true) }
+
+    Column(modifier = modifier.padding(16.dp)) {
+        TextButton(onClick = onBack) { Text("← Back to provinces") }
+
+        Text(province, style = MaterialTheme.typography.headlineSmall)
+
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            label = { Text("Search for your city") },
+            singleLine = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 12.dp)
+        )
+
+        if (shown.isEmpty()) {
+            Text(
+                "No city in $province matches \"${query.trim()}\".",
+                modifier = Modifier.padding(top = 16.dp)
+            )
+        } else {
+            LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.padding(top = 16.dp)
             ) {
-                items(branches) { branch ->
+                items(shown) { (cityName, offices) ->
                     Card(
                         Modifier
                             .fillMaxWidth()
-                            .clickable { onBranchClick(branch) }
+                            .clickable { onCityChosen(cityName, offices) }
                     ) {
                         Column(Modifier.padding(16.dp)) {
-                            Text(branch.name, style = MaterialTheme.typography.titleMedium)
-                            Text("${branch.city}, ${branch.province}")
-                            Text(branch.address)
+                            Text(cityName, style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Open ${formatMinutes(branch.opensAtMin)} to ${formatMinutes(branch.closesAtMin)}",
+                                if (offices.size == 1) "1 office" else "${offices.size} offices",
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun OfficesScreen(
+    modifier: Modifier = Modifier,
+    province: String,
+    city: String,
+    offices: List<Branch>,
+    onBack: () -> Unit,
+    onOfficeClick: (Branch) -> Unit
+) {
+    Column(modifier = modifier.padding(16.dp)) {
+        TextButton(onClick = onBack) { Text("← Back to cities") }
+
+        Text(city, style = MaterialTheme.typography.headlineSmall)
+        Text("$province, ${offices.size} offices")
+
+        Text(
+            "Choose an office",
+            style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.padding(top = 16.dp)
+        )
+
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(top = 12.dp)
+        ) {
+            items(offices.sortedBy { it.name }) { office ->
+                Card(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { onOfficeClick(office) }
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(office.name, style = MaterialTheme.typography.titleMedium)
+                        Text(office.address)
+                        Text(
+                            "Open ${formatMinutes(office.opensAtMin)} to ${formatMinutes(office.closesAtMin)}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
                     }
                 }
             }
@@ -328,10 +526,14 @@ fun ServicesScreen(
     }
 
     Column(modifier = modifier.padding(16.dp)) {
-        TextButton(onClick = onBack) { Text("← Back to branches") }
+        TextButton(onClick = onBack) { Text("← Back") }
 
         Text(branch.name, style = MaterialTheme.typography.headlineSmall)
-        Text("Open ${formatMinutes(branch.opensAtMin)} to ${formatMinutes(branch.closesAtMin)}")
+        Text(branch.address)
+        Text(
+            "Open ${formatMinutes(branch.opensAtMin)} to ${formatMinutes(branch.closesAtMin)}",
+            style = MaterialTheme.typography.bodySmall
+        )
 
         Text(
             "Choose a service",
